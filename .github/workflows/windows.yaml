@@ -1,0 +1,491 @@
+# ============================================================================
+# nginx + nginx-http-flv-module —— Windows x64 自动构建
+#
+# 触发方式
+#   1. 手动触发（workflow_dispatch）：可逐项覆盖组件版本，默认全部取“当前最新”
+#   2. 推送 v* 标签：用标签名作为 Release 名
+#   3. 定时跟进：见文件末尾注释（默认关闭）
+#
+# 产物
+#   dist/nginx-<ver>-http-flv-win64.zip
+#   dist/nginx-<ver>-http-flv-win64.zip.sha256
+#
+# 实现要点
+#   - 用 MSVC(cl) x64 构建。nginx 的 auto/cc/msvc 会从 cl 版本串里认出 x64 并把
+#     NGX_MACHINE 归一为 amd64，auto/lib/openssl/make 随之选 VC-WIN64A，产物是纯 64 位。
+#   - OpenSSL / PCRE2 / zlib 以源码放在 objs/lib 下，由 nginx 自带的 win32 makefile 片段
+#     直接用 cl 静态编译并链接进 nginx.exe，因此发布包里不需要 libssl-3-x64.dll 之类的 DLL。
+#   - 构建完先跑 nginx -V 与 nginx -t（配置里带 rtmp / flv_live 指令）做冒烟验证，
+#     确认模块真的编进去了，再打包、发布。
+#
+# 上游改动导致编译失败时：把 flv_module_ref 指向某个 tag（如 v1.2.15），或把
+# nginx_version 固定到上一个可用版本重新跑即可。
+# ============================================================================
+name: windows-x64
+
+on:
+  workflow_dispatch:
+    inputs:
+      nginx_version:
+        description: "nginx 版本号（latest = 自动取最新）"
+        type: string
+        default: latest
+      nginx_channel:
+        description: "nginx 通道（nginx_version=latest 时生效）"
+        type: choice
+        options:
+          - mainline
+          - stable
+        default: mainline
+      openssl_version:
+        description: "OpenSSL 版本号（latest = 自动取最新）"
+        type: string
+        default: latest
+      pcre2_version:
+        description: "PCRE2 版本号（latest = 自动取最新）"
+        type: string
+        default: latest
+      zlib_version:
+        description: "zlib 版本号（latest = 自动取最新）"
+        type: string
+        default: latest
+      flv_module_ref:
+        description: "nginx-http-flv-module 的 tag/分支（latest = 最新 release，没有则 master）"
+        type: string
+        default: latest
+      publish_release:
+        description: "构建成功后发布到 Releases"
+        type: boolean
+        default: true
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build (windows-x64)
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO_FLV: winshining/nginx-http-flv-module
+      # 手动触发以外的场景 inputs 为空，统一回落到 latest / mainline
+      IN_NGINX: ${{ inputs.nginx_version || 'latest' }}
+      IN_NGINX_CHANNEL: ${{ inputs.nginx_channel || 'mainline' }}
+      IN_OPENSSL: ${{ inputs.openssl_version || 'latest' }}
+      IN_PCRE2: ${{ inputs.pcre2_version || 'latest' }}
+      IN_ZLIB: ${{ inputs.zlib_version || 'latest' }}
+      IN_FLV: ${{ inputs.flv_module_ref || 'latest' }}
+      PUBLISH: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_release }}
+
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      # ----------------------------------------------------------------------
+      # 1. 解析版本：nginx 取 nginx.org 下载页的 Mainline / Stable，
+      #    其余取 GitHub 的 latest release，拿不到就退回按版本号排序的最大 tag。
+      # ----------------------------------------------------------------------
+      - name: 解析各组件版本
+        id: versions
+        run: |
+          set -euo pipefail
+
+          api() {
+            curl -fsSL --retry 3 --retry-delay 2 \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/$1"
+          }
+
+          latest_release_tag() {
+            api "repos/$1/releases/latest" 2>/dev/null | jq -r '.tag_name // ""' || true
+          }
+
+          latest_tag() {
+            api "repos/$1/tags?per_page=100" | jq -r '.[].name' | grep -E "$2" | sort -V | tail -n1 || true
+          }
+
+          # ---- nginx：Mainline 排第一、Stable 排第二 ----
+          if [ "$IN_NGINX" = "latest" ]; then
+            page="$(curl -fsSL --retry 3 https://nginx.org/en/download.html)"
+            list="$(printf '%s' "$page" \
+              | grep -oE 'nginx-[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz' \
+              | sed -e 's|^nginx-||' -e 's|\.tar\.gz$||' \
+              | awk '!seen[$0]++')"
+            if [ "$IN_NGINX_CHANNEL" = "stable" ]; then
+              nginx_version="$(printf '%s\n' "$list" | sed -n 2p)"
+            else
+              nginx_version="$(printf '%s\n' "$list" | sed -n 1p)"
+            fi
+          else
+            nginx_version="$IN_NGINX"
+          fi
+
+          # ---- OpenSSL ----
+          if [ "$IN_OPENSSL" = "latest" ]; then
+            tag="$(latest_release_tag openssl/openssl)"
+            case "$tag" in
+              openssl-3.*) ;;
+              *) tag="" ;;
+            esac
+            [ -n "$tag" ] || tag="$(latest_tag openssl/openssl '^openssl-3\.[0-9]+\.[0-9]+$')"
+            openssl_version="${tag#openssl-}"
+          else
+            openssl_version="$IN_OPENSSL"
+          fi
+
+          # ---- PCRE2 ----
+          if [ "$IN_PCRE2" = "latest" ]; then
+            tag="$(latest_release_tag PCRE2Project/pcre2)"
+            case "$tag" in
+              pcre2-10.*) ;;
+              *) tag="" ;;
+            esac
+            [ -n "$tag" ] || tag="$(latest_tag PCRE2Project/pcre2 '^pcre2-10\.[0-9]+$')"
+            pcre2_version="${tag#pcre2-}"
+          else
+            pcre2_version="$IN_PCRE2"
+          fi
+
+          # ---- zlib ----
+          if [ "$IN_ZLIB" = "latest" ]; then
+            tag="$(latest_release_tag madler/zlib)"
+            [ -n "$tag" ] || tag="$(latest_tag madler/zlib '^v?1\.[0-9]+(\.[0-9]+)*$')"
+            zlib_version="${tag#v}"
+          else
+            zlib_version="$IN_ZLIB"
+          fi
+
+          # ---- nginx-http-flv-module ----
+          if [ "$IN_FLV" = "latest" ]; then
+            tag="$(latest_release_tag "$REPO_FLV")"
+            flv_ref="${tag:-master}"
+          else
+            flv_ref="$IN_FLV"
+          fi
+
+          [ -n "$nginx_version" ]   || { echo "::error::无法确定 nginx 版本";   exit 1; }
+          [ -n "$openssl_version" ] || { echo "::error::无法确定 OpenSSL 版本"; exit 1; }
+          [ -n "$pcre2_version" ]   || { echo "::error::无法确定 PCRE2 版本";   exit 1; }
+          [ -n "$zlib_version" ]    || { echo "::error::无法确定 zlib 版本";    exit 1; }
+          [ -n "$flv_ref" ]         || { echo "::error::无法确定模块 ref";      exit 1; }
+
+          # Release 标签：推送 tag 时沿用该 tag，否则按版本组合生成
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            release_tag="$GITHUB_REF_NAME"
+          else
+            release_tag="nginx-${nginx_version}-http-flv-$(printf '%s' "$flv_ref" | tr '/' '-')"
+          fi
+
+          {
+            echo "NGINX_VERSION=$nginx_version"
+            echo "OPENSSL_VERSION=$openssl_version"
+            echo "PCRE2_VERSION=$pcre2_version"
+            echo "ZLIB_VERSION=$zlib_version"
+            echo "FLV_REF=$flv_ref"
+            echo "RELEASE_TAG=$release_tag"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "### 本次构建使用的上游版本"
+            echo ""
+            echo "| 组件 | 版本 |"
+            echo "| --- | --- |"
+            echo "| nginx | \`$nginx_version\` |"
+            echo "| nginx-http-flv-module | \`$flv_ref\` |"
+            echo "| OpenSSL | \`$openssl_version\` |"
+            echo "| PCRE2 | \`$pcre2_version\` |"
+            echo "| zlib | \`$zlib_version\` |"
+            echo "| Release tag | \`$release_tag\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ----------------------------------------------------------------------
+      # 2. MSVC x64 工具链（vcvarsall x64 + nmake + INCLUDE/LIB）
+      # ----------------------------------------------------------------------
+      - name: 准备 MSVC x64 工具链
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      # 有 NASM 就保留 OpenSSL 的汇编优化；没有则退回 no-asm，保证一定能编过
+      - name: 选择 OpenSSL 编译选项
+        run: |
+          set -euo pipefail
+          if command -v nasm >/dev/null 2>&1; then
+            echo "OPENSSL_OPT=no-tests" >> "$GITHUB_ENV"
+          else
+            echo "OPENSSL_OPT=no-asm no-tests" >> "$GITHUB_ENV"
+          fi
+
+      # ----------------------------------------------------------------------
+      # 3. 下载并解包源码：第三方库必须落在 nginx 的 objs/lib 下，
+      #    模块放在 nginx 源码树内，避免 Windows 上相对路径出问题。
+      # ----------------------------------------------------------------------
+      - name: 下载并解包源码
+        run: |
+          set -euo pipefail
+
+          rm -rf src stage dist
+          mkdir -p src
+
+          curl -fsSL --retry 3 -o src/nginx.tar.gz "https://nginx.org/download/nginx-${NGINX_VERSION}.tar.gz"
+          tar -xzf src/nginx.tar.gz -C src
+          mv "src/nginx-${NGINX_VERSION}" src/nginx
+
+          NGX=src/nginx
+          LIB="$NGX/objs/lib"
+          mkdir -p "$LIB" "$NGX/modules"
+
+          # fetch <目标目录> <候选 URL...>：优先官方 release 附件，失败再退回源码树归档
+          fetch() {
+            dest="$1"
+            shift
+            for url in "$@"; do
+              if curl -fsSL --retry 3 --retry-delay 2 -o src/pkg.tar.gz "$url"; then
+                rm -rf "$dest"
+                mkdir -p "$dest"
+                tar -xzf src/pkg.tar.gz -C "$dest" --strip-components=1
+                return 0
+              fi
+              echo "下载失败，换下一个源：$url"
+            done
+            echo "::error::无法获取 $dest"
+            return 1
+          }
+
+          fetch "$LIB/openssl-${OPENSSL_VERSION}" \
+            "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" \
+            "https://github.com/openssl/openssl/archive/refs/tags/openssl-${OPENSSL_VERSION}.tar.gz"
+
+          fetch "$LIB/pcre2-${PCRE2_VERSION}" \
+            "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-${PCRE2_VERSION}/pcre2-${PCRE2_VERSION}.tar.gz" \
+            "https://github.com/PCRE2Project/pcre2/archive/refs/tags/pcre2-${PCRE2_VERSION}.tar.gz"
+
+          fetch "$LIB/zlib-${ZLIB_VERSION}" \
+            "https://github.com/madler/zlib/releases/download/v${ZLIB_VERSION}/zlib-${ZLIB_VERSION}.tar.gz" \
+            "https://github.com/madler/zlib/archive/refs/tags/v${ZLIB_VERSION}.tar.gz"
+
+          git clone --quiet --depth 1 --branch "$FLV_REF" \
+            "https://github.com/${REPO_FLV}.git" \
+            "$NGX/modules/nginx-http-flv-module"
+          echo "FLV_COMMIT=$(git -C "$NGX/modules/nginx-http-flv-module" rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+          # nginx 的 win32 构建脚本依赖这些文件，缺了会在编译中途才炸，这里提前拦下
+          test -f "$LIB/pcre2-${PCRE2_VERSION}/src/pcre2.h.generic"
+          test -f "$LIB/pcre2-${PCRE2_VERSION}/src/config.h.generic"
+          test -f "$LIB/pcre2-${PCRE2_VERSION}/src/pcre2_chartables.c.dist"
+          test -f "$LIB/zlib-${ZLIB_VERSION}/deflate.c"
+          test -f "$LIB/openssl-${OPENSSL_VERSION}/Configure"
+          test -f "$NGX/modules/nginx-http-flv-module/ngx_http_flv_live_module.c"
+
+      # ----------------------------------------------------------------------
+      # 4. configure + nmake（参数与官方 howto_build_on_win32 一致，
+      #    --prefix= 置空表示以运行目录为前缀，便于绿色包）
+      # ----------------------------------------------------------------------
+      - name: 配置并编译
+        run: |
+          set -euo pipefail
+          cd src/nginx
+
+          ./configure \
+            --with-cc=cl \
+            --builddir=objs \
+            --prefix= \
+            --conf-path=conf/nginx.conf \
+            --pid-path=logs/nginx.pid \
+            --http-log-path=logs/access.log \
+            --error-log-path=logs/error.log \
+            --sbin-path=nginx.exe \
+            --http-client-body-temp-path=temp/client_body_temp \
+            --http-proxy-temp-path=temp/proxy_temp \
+            --http-fastcgi-temp-path=temp/fastcgi_temp \
+            --http-scgi-temp-path=temp/scgi_temp \
+            --http-uwsgi-temp-path=temp/uwsgi_temp \
+            --with-cc-opt="-DFD_SETSIZE=1024" \
+            --with-pcre="objs/lib/pcre2-${PCRE2_VERSION}" \
+            --with-zlib="objs/lib/zlib-${ZLIB_VERSION}" \
+            --with-openssl="objs/lib/openssl-${OPENSSL_VERSION}" \
+            --with-openssl-opt="${OPENSSL_OPT}" \
+            --with-threads \
+            --with-http_ssl_module \
+            --with-http_v2_module \
+            --with-http_realip_module \
+            --with-http_addition_module \
+            --with-http_sub_module \
+            --with-http_dav_module \
+            --with-http_stub_status_module \
+            --with-http_mp4_module \
+            --with-http_gzip_static_module \
+            --with-http_secure_link_module \
+            --with-http_slice_module \
+            --with-http_auth_request_module \
+            --with-stream \
+            --with-stream_ssl_module \
+            --with-stream_realip_module \
+            --with-stream_ssl_preread_module \
+            --add-module="modules/nginx-http-flv-module"
+
+          # 显式指定 build 目标：objs/Makefile 里排在最前面的是各依赖库规则，
+          # 直接 nmake 取第一个目标并不稳妥
+          nmake -f objs/Makefile build
+
+          test -f objs/nginx.exe
+          echo "== nginx -V =="
+          ./objs/nginx.exe -V
+
+      # ----------------------------------------------------------------------
+      # 5. 冒烟验证 + 摆好发布目录结构（对齐官方 zip：nginx.exe/conf/html/logs/temp）
+      # ----------------------------------------------------------------------
+      - name: 冒烟验证并整理发布目录
+        run: |
+          set -euo pipefail
+
+          name="nginx-${NGINX_VERSION}-http-flv-win64"
+          stage="stage/$name"
+          rm -rf stage
+          mkdir -p "$stage/conf" "$stage/html" "$stage/logs" "$stage/temp"
+
+          cp src/nginx/objs/nginx.exe "$stage/"
+          cp -R src/nginx/conf/. "$stage/conf/"
+          cp -R src/nginx/html/. "$stage/html/"
+
+          {
+            echo "nginx: ${NGINX_VERSION}"
+            echo "nginx-http-flv-module: ${FLV_REF} (${FLV_COMMIT})"
+            echo "openssl: ${OPENSSL_VERSION} (static)"
+            echo "pcre2: ${PCRE2_VERSION} (static)"
+            echo "zlib: ${ZLIB_VERSION} (static)"
+            echo "toolchain: MSVC x64 + nmake, windows-2022 runner"
+            echo "commit: ${GITHUB_SHA}"
+            echo ""
+            echo "== nginx -V =="
+          } > "$stage/BUILD-INFO.txt"
+          ( cd "$stage" && ./nginx.exe -V ) >> "$stage/BUILD-INFO.txt" 2>&1
+
+          # 带 rtmp / flv_live / rtmp_stat 的配置：能过 -t 就说明模块指令确实注册上了
+          cat > "$stage/conf/live-test.conf" <<'EOF'
+          worker_processes  1;
+          error_log  logs/error.log;
+          pid        logs/nginx.pid;
+
+          events {
+              worker_connections  64;
+          }
+
+          rtmp {
+              server {
+                  listen 1935;
+                  application live {
+                      live on;
+                  }
+              }
+          }
+
+          http {
+              server {
+                  listen 8080;
+                  location /live {
+                      flv_live on;
+                  }
+                  location /stat {
+                      rtmp_stat all;
+                  }
+              }
+          }
+          EOF
+
+          echo "== nginx -t（含 rtmp / flv_live）=="
+          ( cd "$stage" && ./nginx.exe -t -c conf/live-test.conf )
+
+          rm -f "$stage/conf/live-test.conf"
+          rm -f "$stage/logs/"* 2>/dev/null || true
+          ls -R "$stage" | head -40
+
+      # ----------------------------------------------------------------------
+      # 6. 打包（7z 打头，保留 logs/temp 空目录；无 7z 时退回 Compress-Archive）
+      # ----------------------------------------------------------------------
+      - name: 打包并生成校验和
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $name = "nginx-$env:NGINX_VERSION-http-flv-win64"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $zip = "dist/$name.zip"
+
+          $sevenZip = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+          Push-Location stage
+          try {
+            if (Test-Path $sevenZip) {
+              & $sevenZip a -tzip -mx=9 "../$zip" $name | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "7z 打包失败（退出码 $LASTEXITCODE）" }
+            } else {
+              Compress-Archive -Path $name -DestinationPath "../$zip" -Force
+            }
+          } finally {
+            Pop-Location
+          }
+
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path "$zip.sha256" -Value "$hash  $name.zip" -Encoding ascii
+
+          Get-ChildItem dist | Select-Object Name, Length | Format-Table
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: nginx-http-flv-win64-${{ env.NGINX_VERSION }}
+          path: dist/*
+          if-no-files-found: error
+
+      # ----------------------------------------------------------------------
+      # 7. 发布到 Releases（tag 已存在则更新该 release 的资产）
+      # ----------------------------------------------------------------------
+      - name: 发布到 GitHub Releases
+        if: env.PUBLISH == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: nginx ${{ env.NGINX_VERSION }} + nginx-http-flv-module (${{ env.FLV_REF }}) win64
+          make_latest: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.zip
+            dist/*.zip.sha256
+          body: |
+            ## Windows x64 构建
+
+            | 组件 | 版本 |
+            | --- | --- |
+            | nginx | `${{ env.NGINX_VERSION }}` |
+            | nginx-http-flv-module | `${{ env.FLV_REF }}`（${{ env.FLV_COMMIT }}） |
+            | OpenSSL | `${{ env.OPENSSL_VERSION }}`（静态链接） |
+            | PCRE2 | `${{ env.PCRE2_VERSION }}`（静态链接） |
+            | zlib | `${{ env.ZLIB_VERSION }}`（静态链接） |
+            | 工具链 | MSVC x64 + nmake（windows-2022） |
+
+            - 解压后直接运行 `nginx.exe`，OpenSSL / PCRE2 / zlib 已静态编入，无需额外 DLL
+            - 已编入 `--add-module=nginx-http-flv-module`（rtmp + http-flv 直播）
+            - 已通过 `nginx.exe -V` 与 `nginx.exe -t`（配置含 `rtmp`、`flv_live`、`rtmp_stat`）
+            - 源码提交：`${{ github.sha }}`
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+# ----------------------------------------------------------------------------
+# 想每月自动跟进上游最新版本？把下面几行并入上面的 on: 里即可（默认关闭，
+# 避免在无人值守的情况下自动推 Release）。
+#
+#  schedule:
+#    - cron: "0 3 1 * *"
+# ----------------------------------------------------------------------------
