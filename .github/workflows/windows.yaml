@@ -218,14 +218,16 @@ jobs:
         with:
           arch: x64
 
-      # 有 NASM 就保留 OpenSSL 的汇编优化；没有则退回 no-asm，保证一定能编过
+      # 有 NASM 就保留 OpenSSL 的汇编优化；没有则退回 no-asm，保证一定能编过。
+      # 注意：nginx 把 --with-openssl-opt 的内容直接拼进 nmake 命令行（NAME=value 形式），
+      # 带空格会把后面的词当成 make 目标，所以这里只能给单个选项。
       - name: 选择 OpenSSL 编译选项
         run: |
           set -euo pipefail
           if command -v nasm >/dev/null 2>&1; then
             echo "OPENSSL_OPT=no-tests" >> "$GITHUB_ENV"
           else
-            echo "OPENSSL_OPT=no-asm no-tests" >> "$GITHUB_ENV"
+            echo "OPENSSL_OPT=no-asm" >> "$GITHUB_ENV"
           fi
 
       # ----------------------------------------------------------------------
@@ -298,6 +300,10 @@ jobs:
           set -euo pipefail
           cd src/nginx
 
+          # 注意：Windows 上没有线程池和文件 AIO，nginx 的 auto/threads 遇到 --with-threads
+          # 会直接打印“--with-threads is not supported on Windows”并退出，因此下面不能出现
+          # --with-threads / --with-file-aio。其余选项与官方 Windows 发布版的 configure 一致。
+
           ./configure \
             --with-cc=cl \
             --builddir=objs \
@@ -317,7 +323,6 @@ jobs:
             --with-zlib="objs/lib/zlib-${ZLIB_VERSION}" \
             --with-openssl="objs/lib/openssl-${OPENSSL_VERSION}" \
             --with-openssl-opt="${OPENSSL_OPT}" \
-            --with-threads \
             --with-http_ssl_module \
             --with-http_v2_module \
             --with-http_realip_module \
@@ -336,9 +341,10 @@ jobs:
             --with-stream_ssl_preread_module \
             --add-module="modules/nginx-http-flv-module"
 
-          # 显式指定 build 目标：objs/Makefile 里排在最前面的是各依赖库规则，
-          # 直接 nmake 取第一个目标并不稳妥
-          nmake -f objs/Makefile build
+          # 显式点名 binary 目标：一来 objs/Makefile 里排在最前面的是各依赖库规则，
+          # 裸 nmake 取默认目标不稳妥；二来 build 还带 manpage 目标，它靠 sed 生成
+          # nginx.8，对 Windows 包毫无用处，只会多一个可能失败的点。
+          nmake -f objs/Makefile binary
 
           test -f objs/nginx.exe
           echo "== nginx -V =="
