@@ -292,10 +292,10 @@ jobs:
           test -f "$NGX/modules/nginx-http-flv-module/ngx_http_flv_live_module.c"
 
       # ----------------------------------------------------------------------
-      # 4. configure + nmake（参数与官方 howto_build_on_win32 一致，
+      # 4. configure（参数与官方 howto_build_on_win32 一致，
       #    --prefix= 置空表示以运行目录为前缀，便于绿色包）
       # ----------------------------------------------------------------------
-      - name: 配置并编译
+      - name: 配置（configure）
         run: |
           set -euo pipefail
           cd src/nginx
@@ -341,17 +341,43 @@ jobs:
             --with-stream_ssl_preread_module \
             --add-module="modules/nginx-http-flv-module"
 
-          # 显式点名 binary 目标：一来 objs/Makefile 里排在最前面的是各依赖库规则，
-          # 裸 nmake 取默认目标不稳妥；二来 build 还带 manpage 目标，它靠 sed 生成
-          # nginx.8，对 Windows 包毫无用处，只会多一个可能失败的点。
-          nmake -f objs/Makefile binary
+      # ----------------------------------------------------------------------
+      # 5. nmake 编译
+      #
+      # 这一步刻意用 cmd 而不是 bash：nginx 的 win32 makefile 片段会调用
+      # `perl Configure ...` 来编 OpenSSL，而在 Git Bash 里派生的进程会把
+      # C:\Program Files\Git\usr\bin 排到 PATH 前面，`perl` 就落到 MSYS 版 perl 上，
+      # 它缺 Locale::Maketext::Simple（IPC::Cmd 的依赖），Configure 会在第一行就崩
+      # （Can't locate Locale/Maketext/Simple.pm in @INC）。cmd 里 PATH 不会被改写，
+      # 把 Strawberry Perl 顶到最前面即可。
+      # ----------------------------------------------------------------------
+      - name: 编译（nmake）
+        shell: cmd
+        run: |
+          if not exist "C:\Strawberry\perl\bin\perl.exe" (
+            echo Strawberry Perl not found on this runner & exit /b 1
+          )
+          set "PATH=C:\Strawberry\perl\bin;%PATH%"
+          where perl
+          perl -MLocale::Maketext::Simple -e "print qq(perl core modules ok\n)"
+          if errorlevel 1 exit /b 1
 
-          test -f objs/nginx.exe
-          echo "== nginx -V =="
-          ./objs/nginx.exe -V
+          cd src\nginx
+
+          rem 显式点名 binary 目标：objs\Makefile 里排在最前面的是各依赖库规则，
+          rem 裸 nmake 取默认目标不稳妥；而 build 还带 manpage 目标，它靠 sed 生成
+          rem nginx.8，对 Windows 包毫无用处，只会多一个可能失败的点。
+          nmake -f objs\Makefile binary
+          if errorlevel 1 exit /b 1
+
+          if not exist objs\nginx.exe (
+            echo objs\nginx.exe is missing after nmake & exit /b 1
+          )
+          echo == nginx -V ==
+          objs\nginx.exe -V
 
       # ----------------------------------------------------------------------
-      # 5. 冒烟验证 + 摆好发布目录结构（对齐官方 zip：nginx.exe/conf/html/logs/temp）
+      # 6. 冒烟验证 + 摆好发布目录结构（对齐官方 zip：nginx.exe/conf/html/logs/temp）
       # ----------------------------------------------------------------------
       - name: 冒烟验证并整理发布目录
         run: |
@@ -419,7 +445,7 @@ jobs:
           ls -R "$stage" | head -40
 
       # ----------------------------------------------------------------------
-      # 6. 打包（7z 打头，保留 logs/temp 空目录；无 7z 时退回 Compress-Archive）
+      # 7. 打包（7z 打头，保留 logs/temp 空目录；无 7z 时退回 Compress-Archive）
       # ----------------------------------------------------------------------
       - name: 打包并生成校验和
         shell: pwsh
@@ -456,7 +482,7 @@ jobs:
           if-no-files-found: error
 
       # ----------------------------------------------------------------------
-      # 7. 发布到 Releases（tag 已存在则更新该 release 的资产）
+      # 8. 发布到 Releases（tag 已存在则更新该 release 的资产）
       # ----------------------------------------------------------------------
       - name: 发布到 GitHub Releases
         if: env.PUBLISH == 'true'
