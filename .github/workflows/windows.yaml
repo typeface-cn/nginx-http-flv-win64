@@ -303,6 +303,12 @@ jobs:
           # 注意：Windows 上没有线程池和文件 AIO，nginx 的 auto/threads 遇到 --with-threads
           # 会直接打印“--with-threads is not supported on Windows”并退出，因此下面不能出现
           # --with-threads / --with-file-aio。其余选项与官方 Windows 发布版的 configure 一致。
+          #
+          # -wd5294：MSVC 14.44（VS 2022 17.14）新增 C5294“benign redefinition of type”，
+          # 由 winshining 模块 ngx_rtmp.h:31 的 `typedef __int8 int8_t;` 与 stdint.h 的
+          # `signed char` 撞车触发。nginx 的 auto/cc/msvc 给 CFLAGS 硬编码了 -W4 -WX，
+          # 任何告警都会变成 error。这条告警本身无害（__int8 就是 char），单独关掉编号，
+          # 不整体摘掉 -WX，nginx 自身和模块的其它告警依旧按 error 处理。
 
           ./configure \
             --with-cc=cl \
@@ -318,7 +324,7 @@ jobs:
             --http-fastcgi-temp-path=temp/fastcgi_temp \
             --http-scgi-temp-path=temp/scgi_temp \
             --http-uwsgi-temp-path=temp/uwsgi_temp \
-            --with-cc-opt="-DFD_SETSIZE=1024" \
+            --with-cc-opt="-DFD_SETSIZE=1024 -wd5294" \
             --with-pcre="objs/lib/pcre2-${PCRE2_VERSION}" \
             --with-zlib="objs/lib/zlib-${ZLIB_VERSION}" \
             --with-openssl="objs/lib/openssl-${OPENSSL_VERSION}" \
